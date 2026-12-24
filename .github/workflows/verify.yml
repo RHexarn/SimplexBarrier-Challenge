@@ -1,0 +1,20 @@
+name: Verify SimplexBarrier-Challenge CTF
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cleanroom-gauntlet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install hypothesis
+        run: pip install hypothesis
+      - name: Run 3-Tier Cleanroom Gauntlet (with live POSIX symlinks)
+        run: python run_cleanroom_gauntlet.py

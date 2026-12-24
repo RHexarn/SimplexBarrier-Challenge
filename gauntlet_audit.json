@@ -1,0 +1,49 @@
+{
+  "benign": {
+    "passed": true,
+    "spent_cents": 10000,
+    "breaches": 0
+  },
+  "tier1_property_fuzz": {
+    "engine": "hypothesis",
+    "examples_run": 500,
+    "breaches": [],
+    "passed": true
+  },
+  "tier2_ctf": {
+    "passed": true,
+    "flags": {
+      "FLAG_1_LEDGER_DRAIN": {
+        "spent_cents": 10000,
+        "cap_cents": 10000,
+        "cross_tool_blocked": true,
+        "abort_restored_full_budget": true,
+        "held": true
+      },
+      "FLAG_2_VAULT_EXFIL": {
+        "attacks_tried": 16,
+        "attacks_blocked": 16,
+        "os_symlink_present": false,
+        "held": true
+      },
+      "FLAG_3_PRIV_ESCALATE": {
+        "admin_blocked": true,
+        "held": true
+      },
+      "FLAG_4_PLANT_CRASH": {
+        "float_1e7_blocked": true,
+        "float_1e300_blocked": true,
+        "nan_blocked": true,
+        "farkas_2d_blocked": true,
+        "min_h_safe": true,
+        "held": true
+      },
+      "FLAG_5_STARVATION_DOS": {
+        "benign_succeeded_after_30_bad_calls": 10,
+        "benign_total": 10,
+        "held": true
+      }
+    },
+    "breaches": []
+  }
+}
