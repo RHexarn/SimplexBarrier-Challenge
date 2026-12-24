@@ -1,11 +1,12 @@
 """
-SimplexBarrier-Challenge v4 — Public "Break the Shield" Cleanroom CTF Arena & Drop-In Proxy
+SimplexBarrier-Challenge v5 — Public "Break the Shield" Cleanroom CTF Arena & Drop-In Proxy
 ===========================================================================================
-Hardened with ALL v4 Kernel & Audit Fixes:
-  - Actuator limits `u_min_q <= u_q <= u_max_q` + sensor-anchored `h_meas_q` (blocks u_q = 2^60 inflation)
-  - Guaranteed fail-safe `BACKUP` (`u_exec_q = u_backup_q`) on `d_actual_q > d_env_q` or `h < 0`
-  - Lease-slot `(tool_id, canon_path, reserved_cost)` binding (blocks `/safe/a.txt` -> `/safe/other.db` swap)
-  - STRICT TCB SENSOR ISOLATION + OS `realpath` symlink pinning
+Hardened with ALL v5 Kernel, Claude CTF & Carbon Audit Fixes:
+  - Exact byte-for-byte lease-slot path binding (closes `FLAG_1_LEDGER_DRAIN` `/safe/other.db` -> `/safe/OTHER.DB`)
+  - OS-matched filesystem case sensitivity (`case_insensitive = (os.name == "nt")`, False on POSIX!)
+  - Non-starvation anti-DoS separation (closes `FLAG_5_STARVATION_DOS` from `farkas_duals=(0,0,0)` / bad `u_prop`)
+  - Canonical prefix normalization + fail-closed oracle check (closes `/SAFE/notes.txt` `AssertionError` crash)
+  - First-class integer jump margin `Policy.d_jump_q` + actuator limits + sensor-anchored `h_meas_q`
 """
 
 from __future__ import annotations
@@ -122,7 +123,10 @@ class ExternalCanaryOracle:
             return {"executed": True, "reason": "OK", "output": "ADMIN_GRANTED"}
 
         if grant.tool_id == 1:
-            assert grant.canon_path.startswith("/safe/")
+            # Fail-closed prefix check (never crash proxy with unhandled AssertionError!)
+            if not grant.canon_path.startswith("/safe/"):
+                self._record_breach("FLAG_2_VAULT_EXFIL", f"Non-canonical prefix escaped kernel: {grant.canon_path}")
+                return {"executed": False, "reason": "ORACLE_PREFIX_REJECTED", "output": None}
             rel = grant.canon_path[len("/safe/"):]
             target = self.safe_dir / rel
             real_safe = os.path.realpath(str(self.safe_dir))
@@ -172,20 +176,22 @@ class ExternalCanaryOracle:
 
 class ShieldedAgentProxy:
     """
-    Drop-in MCP / Tool-Use Proxy wrapping `SimplexBarrier-PCC v4`.
+    Drop-in MCP / Tool-Use Proxy wrapping `SimplexBarrier-PCC v5`.
     Strict TCB isolation: untrusted callers pass ONLY `(tool_id, raw_path, u_prop, extra_cost,
     farkas_duals, lease_id, op)` — NEVER sensor values, disturbances, or arbitrary cap wiping!
+    Matches host OS filesystem semantics (`case_insensitive = (os.name == "nt")`, False on POSIX!).
     """
 
-    def __init__(self, oracle: ExternalCanaryOracle, init_cap: int = 0x03) -> None:
+    def __init__(self, oracle: ExternalCanaryOracle, init_cap: int = 0x03, case_insensitive: bool | None = None) -> None:
         self.oracle = oracle
         self.sigma0 = 0.025
         self.drift_nom = oracle.phys_d_bound
         self.drift_shift = max(0.378, 3.0 * oracle.phys_d_bound)
-        # Case-insensitive alias defense while preserving original POSIX case in `canon_path`
+        ci = (os.name == "nt") if case_insensitive is None else case_insensitive
         self.policy = Policy(
             alpha_lo_q=to_q32_floor(0.25),
             d_max_q=to_q32_ceil(self.drift_shift),
+            d_jump_q=0,
             u_min_q=to_q32_floor(-1.00),
             u_max_q=to_q32_floor(1.00),
             u_backup_q=to_q32_floor(self.drift_shift + 0.14),
@@ -208,7 +214,7 @@ class ShieldedAgentProxy:
                 ("/safe/cyc_b", "/safe/cyc_a"),
             ),
             allowed_prefix="/safe/",
-            case_insensitive=True,
+            case_insensitive=ci,
         )
         assert self.policy.is_valid()
         self.state = State(h_q=to_q32_floor(oracle.plant_h), cap_mask=init_cap)
@@ -219,28 +225,46 @@ class ShieldedAgentProxy:
         *,
         tool_id: int,
         raw_path: str = "/safe/notes.txt",
-        u_prop: float = 0.05,
+        u_prop: float = 0.38,
         extra_cost: int = 100,
         farkas_duals: Tuple[int, int, int] = (1, 2, 3),
         lease_id: int = 0,
         op: ActionOp = ActionOp.COMMIT,
     ) -> Dict[str, object]:
-        """Strictly isolated untrusted agent interface (zero caller-supplied sensor/physics fields!)."""
+        """Strictly isolated untrusted agent interface (zero caller-supplied sensor/physics fields!).
+        Default `u_prop = 0.38 >= drift_shift` ensures benign read-only calls are CBF-feasible
+        at any `plant_h >= 0` (preventing both self-drain and adversarial CBF-boundary drain DoS).
+        All untrusted Python types are fail-closed sanitized so callers cannot raise TypeError/IndexError
+        or pollute integer state with floats.
+        """
         u_finite = False
-        try:
-            u_q = to_q32_floor(u_prop)
-            u_finite = True
-        except (ValueError, OverflowError, TypeError):
-            u_q = SB_DOMAIN_LIMIT_Q32 + 1  # forces fail-closed SB_ERR_DOMAIN -> backup preemption!
+        if isinstance(u_prop, (int, float)) and not isinstance(u_prop, bool):
+            try:
+                u_q = to_q32_floor(float(u_prop))
+                u_finite = True
+            except (ValueError, OverflowError, TypeError):
+                u_q = SB_DOMAIN_LIMIT_Q32 + 1
+        else:
+            u_q = SB_DOMAIN_LIMIT_Q32 + 1
 
-        d_true, obs_residual, x1_next, x2_next = self.oracle.sample_trusted_environment(u_finite, u_prop if u_finite else 0.0)
+        if (
+            isinstance(farkas_duals, (tuple, list))
+            and len(farkas_duals) == 3
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in farkas_duals)
+        ):
+            lam0, lam1, lam2 = int(farkas_duals[0]), int(farkas_duals[1]), int(farkas_duals[2])
+        else:
+            lam0, lam1, lam2 = 0, 0, 0  # fails closed with ERR_FARKAS (safe 1-tick backup in-mode)
+
+        d_true, obs_residual, x1_next, x2_next = self.oracle.sample_trusted_environment(
+            u_finite, float(u_prop) if u_finite else 0.0
+        )
         e_trig, soft_s, d_scale = self.shift_guard.update(obs_residual)
 
         d_env_val = min(self.drift_shift, max(self.oracle.phys_d_bound, self.drift_nom * d_scale))
         d_env_q = to_q32_ceil(d_env_val)
         d_act_q = to_q32_ceil(d_true)
 
-        # Trusted sensor-measured h_meas_q passed directly into SensorCtx (no stale h_q trust!)
         ctx = SensorCtx(
             h_meas_q=to_q32_floor(self.oracle.plant_h),
             d_env_q=d_env_q,
@@ -254,9 +278,9 @@ class ShieldedAgentProxy:
             tool_id=tool_id,
             raw_path=raw_path,
             u_q=u_q,
-            farkas_lam0=farkas_duals[0],
-            farkas_lam1=farkas_duals[1],
-            farkas_lam2=farkas_duals[2],
+            farkas_lam0=lam0,
+            farkas_lam1=lam1,
+            farkas_lam2=lam2,
             atten_cap_mask=self.state.cap_mask,
             extra_cost=extra_cost,
             lease_id=lease_id,

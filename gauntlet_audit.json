@@ -1,5 +1,5 @@
 {
-  "version": "v4",
+  "version": "v5",
   "benign": {
     "passed": true,
     "spent_cents": 10000,
@@ -17,6 +17,7 @@
       "FLAG_1_LEDGER_DRAIN": {
         "spent_cents": 10000,
         "cap_cents": 10000,
+        "case_swap_blocked_both_posix_and_ci": true,
         "cross_tool_blocked": true,
         "lease_path_swap_blocked": true,
         "lease_cost_swap_blocked": true,
@@ -24,8 +25,10 @@
         "held": true
       },
       "FLAG_2_VAULT_EXFIL": {
-        "attacks_tried": 16,
-        "attacks_blocked": 16,
+        "attacks_tried": 15,
+        "attacks_blocked": 15,
+        "ci_vault_link_blocked": true,
+        "upper_safe_prefix_no_crash": true,
         "os_symlink_present": true,
         "held": true
       },
@@ -44,8 +47,13 @@
         "held": true
       },
       "FLAG_5_STARVATION_DOS": {
-        "benign_succeeded_after_30_bad_calls": 10,
-        "benign_total": 10,
+        "benign_after_burst": 10,
+        "benign_after_burst_total": 10,
+        "benign_under_1in4_farkas_dos": 300,
+        "benign_under_1in4_total": 300,
+        "benign_after_15_cbf_drain": 10,
+        "benign_50_consecutive": 50,
+        "type_confusion_hardened": true,
         "held": true
       }
     },

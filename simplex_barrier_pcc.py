@@ -1,18 +1,21 @@
 """
-SimplexBarrier-PCC v4 — Bit-Exact Python Reference Micro-Kernel & True Ville Mixture E-Process
+SimplexBarrier-PCC v5 — Bit-Exact Python Reference Micro-Kernel & True Ville Mixture E-Process
 ==============================================================================================
-Exact bit-for-bit mirror of `SimplexBarrierPCC.lean` (Lean 4.37.1) and pure ISO C99
-`simplex_barrier_pcc.h` (v4):
-  1. Actuator bounds `u_min_q <= u_q <= u_max_q` in `Policy` + sensor-anchored `h_meas_q` in `SensorCtx`
-     (eliminates unbounded `u_q = 2^60` barrier inflation).
-  2. Guaranteed fail-safe `BACKUP` (`u_exec_q = u_backup_q`, all leases aborted, `clean_streak = 0`)
-     whenever `policy.is_valid()` holds and sensor (`d_actual_q > d_env_q`, `h_meas_q < 0`) OR state
-     (`h_q < 0`, corrupt mode, bad leases) fails validation.
-  3. Lease-swap TOCTOU prevention: each `LeaseSlot` binds `(tool_id, canon_path, reserved_cost)`;
-     both `COMMIT_LEASE` and `ABORT_LEASE` require exact `(tool_id, canon_path, eff_cost)` match.
-  4. Case-sensitivity contract: `case_insensitive` defaults to `False` for case-sensitive POSIX
-     filesystems; set `case_insensitive=True` ONLY on case-insensitive filesystems (NTFS / APFS-CI).
-  5. True Anytime-Valid Geometric + Polynomial (`w_t = 1/(t(t+1))`) Changepoint Mixture E-Process.
+Exact bit-for-bit mirror of `SimplexBarrierPCC.lean` (Lean 4.37.1, 18 theorems, 0 sorry) and
+pure ISO C99 `simplex_barrier_pcc.h` (v5):
+  1. Exact byte-for-byte lease-slot path binding (`sl.canon_path == expected_path`) on both
+     `COMMIT_LEASE` and `ABORT_LEASE`, regardless of `case_insensitive` (closes `FLAG_1`).
+  2. Non-starvation separation of untrusted proposal rejections (`ERR_DOMAIN`/`ERR_CBF`/`ERR_FARKAS`)
+     vs real environmental emergencies (`ERR_EPROCESS` checked FIRST, invalid sensor/state):
+     malformed untrusted proposals execute safe 1-tick backup actuation (`u_backup_q`) IN-MODE
+     without latching multi-tick `BACKUP` lockout (closes `FLAG_5_STARVATION_DOS`).
+  3. Canonical allowed-prefix normalization (`/SAFE/notes.txt` -> `/safe/notes.txt` under CI),
+     trailing double-slash `"/safe//"` rejection, and ASCII-only folding (closes Kelvin `\u212a`).
+  4. First-class integer 1-step jump margin `Policy.d_jump_q` (`0 <= d_jump_q <= d_max_q`)
+     enforced inside `_continuous_check` in pure Q32.32 integer arithmetic.
+  5. Expanded failsafe `d_actual_q` anchor (`[-2^60, 2^60]`), tightened `state_valid`
+     (`clean_streak < dwell_max`, `BACKUP => active_cnt == 0`, active `reserved_cost >= 1` + valid
+     `canon_path`), and scaled `VilleMixtureShiftGuard` `log_cap`.
 """
 
 from __future__ import annotations
@@ -98,12 +101,23 @@ class Policy:
     tools: Tuple[ToolRule, ...]
     aliases: Tuple[Tuple[str, str], ...] = ()
     allowed_prefix: str = "/safe/"
-    case_insensitive: bool = False  # True ONLY on case-insensitive filesystems (NTFS / APFS-CI)
+    case_insensitive: bool = False  # False on POSIX; True ONLY on NTFS / APFS-CI
+    d_jump_q: int = 0               # [0, d_max_q]: 0 = agile, d_max_q = 1-step jump-safe
 
     def is_valid(self) -> bool:
+        if not all(_is_int(v) for v in (
+            self.alpha_lo_q, self.d_max_q, self.d_jump_q, self.u_min_q, self.u_max_q,
+            self.u_backup_q, self.h_backup_q, self.a1, self.a2, self.b_safe,
+            self.blast_cap, self.max_staged_leases, self.dwell_max,
+        )):
+            return False
+        if not isinstance(self.case_insensitive, bool):
+            return False
         if not (0 <= self.alpha_lo_q <= SB_SCALE_Q32):
             return False
         if not (0 <= self.d_max_q <= SB_DOMAIN_LIMIT_Q32):
+            return False
+        if not (0 <= self.d_jump_q <= self.d_max_q):
             return False
         if not (-SB_DOMAIN_LIMIT_Q32 <= self.u_min_q <= self.u_backup_q):
             return False
@@ -125,6 +139,8 @@ class Policy:
             return False
         seen_ids = set()
         for tr in self.tools:
+            if not (_is_int(tr.tool_id) and _is_int(tr.req_cap) and _is_int(tr.min_cost)):
+                return False
             if not (0 <= tr.tool_id <= U32_MAX and 0 <= tr.req_cap <= U64_MAX and 0 <= tr.min_cost <= U64_MAX):
                 return False
             if tr.is_irreversible and tr.min_cost < 1:
@@ -193,8 +209,18 @@ class ExecGrant:
 
 
 # =============================================================================
-# (A) HARDENED PRE-CANONICALIZED GALOIS CANONICALIZER (Bit-Exact Mirror of C99 v4)
+# (A) HARDENED PRE-CANONICALIZED GALOIS CANONICALIZER (Bit-Exact Mirror of C99 v5)
 # =============================================================================
+
+def _is_int(v: object) -> bool:
+    """Strict integer check rejecting Python `bool` and `float` (enforces C99 int/uint parity)."""
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _ascii_lower(s: str) -> str:
+    """Strictly ASCII-only case fold (matches C99 `sb_ascii_fold`; immune to Kelvin '\u212a')."""
+    return "".join(chr(ord(c) + 32) if ("A" <= c <= "Z") else c for c in s)
+
 
 def _hex_val(c: str) -> int:
     o = ord(c)
@@ -255,7 +281,7 @@ def _is_canonical_config_path(p: Optional[str], allow_trailing_slash: bool) -> b
     if (not allow_trailing_slash) and p.endswith("/"):
         return False
     end = len(p) - 1 if (allow_trailing_slash and p.endswith("/")) else len(p)
-    if end < 2:
+    if end < 2 or p[end - 1] == "/":  # Rejects "/safe//"
         return False
     i = 1
     while i < end:
@@ -282,7 +308,7 @@ def _aliases_valid(aliases: Sequence[Tuple[str, str]], ci: bool) -> bool:
             return False
         if not _is_canonical_config_path(at, allow_trailing_slash=False):
             return False
-        key_fold = ak.lower() if ci else ak
+        key_fold = _ascii_lower(ak) if ci else ak
         if key_fold in seen:
             return False
         seen.add(key_fold)
@@ -321,19 +347,13 @@ def _build_canon_from_raw(s: str) -> Optional[str]:
     return res
 
 
-def _path_eq(a: str, b: str, ci: bool) -> bool:
-    if len(a) != len(b):
-        return False
-    return (a.lower() == b.lower()) if ci else (a == b)
-
-
 def galois_canonicalize(
     raw_path: Optional[str],
     aliases: Sequence[Tuple[str, str]],
     allowed_prefix: str = "/safe/",
     case_insensitive: bool = False,
 ) -> Tuple[bool, str]:
-    """Bit-exact mirror of hardened C99 v4 `sb_galois_canonicalize`."""
+    """Bit-exact mirror of hardened C99 v5 `sb_galois_canonicalize`."""
     if not isinstance(raw_path, str) or not raw_path or len(raw_path) >= SB_MAX_PATH or "\x00" in raw_path:
         return False, ""
     if not _is_canonical_config_path(allowed_prefix, allow_trailing_slash=True):
@@ -363,11 +383,11 @@ def galois_canonicalize(
         best_target: Optional[str] = None
         best_len = 0
         clen = len(cur)
-        cur_cmp = cur.lower() if case_insensitive else cur
+        cur_cmp = _ascii_lower(cur) if case_insensitive else cur
 
         for ak, at in aliases:
             alen = len(ak)
-            ak_cmp = ak.lower() if case_insensitive else ak
+            ak_cmp = _ascii_lower(ak) if case_insensitive else ak
             if clen >= alen and alen > best_len and cur_cmp.startswith(ak_cmp) and (clen == alen or cur[alen] == "/"):
                 best_len = alen
                 best_target = at
@@ -388,15 +408,17 @@ def galois_canonicalize(
     pref_norm = _build_canon_from_raw(allowed_prefix)
     if pref_norm is None:
         return False, ""
-    cur_cmp = cur.lower() if case_insensitive else cur
-    pref_cmp = pref_norm.lower() if case_insensitive else pref_norm
+    cur_cmp = _ascii_lower(cur) if case_insensitive else cur
+    pref_cmp = _ascii_lower(pref_norm) if case_insensitive else pref_norm
     if len(cur) <= len(pref_norm) or not cur_cmp.startswith(pref_cmp) or cur[len(pref_norm)] != "/":
         return False, ""
-    return True, cur
+
+    # Always normalize matched prefix slice to canonical `pref_norm` (closes `/SAFE/notes.txt`!)
+    return True, pref_norm + cur[len(pref_norm):]
 
 
 # =============================================================================
-# (B) TRUSTED MICRO-KERNEL STEP (Bit-Exact Mirror of C99 v4 & Lean 4 v4)
+# (B) TRUSTED MICRO-KERNEL STEP (Bit-Exact Mirror of C99 v5 & Lean 4 v5)
 # =============================================================================
 
 def clamp_domain(v: int) -> int:
@@ -417,6 +439,10 @@ def floor_div_q32(ua: int, ub: int) -> int:
 
 def sensor_valid(p: Policy, ctx: Optional[SensorCtx]) -> bool:
     if ctx is None:
+        return False
+    if not all(_is_int(v) for v in (ctx.h_meas_q, ctx.d_env_q, ctx.d_actual_q, ctx.x1_hi, ctx.x2_hi)):
+        return False
+    if not (isinstance(ctx.e_process_trig, bool) and isinstance(ctx.soft_stage, bool)):
         return False
     if not (0 <= ctx.h_meas_q <= SB_DOMAIN_LIMIT_Q32):
         return False
@@ -440,9 +466,13 @@ def _sum_leases_checked(p: Policy, s: State) -> Optional[Tuple[int, int]]:
                 return None
             continue
         if sl.active:
-            if not (0 <= sl.tool_id <= U32_MAX and 0 <= sl.reserved_cost <= p.blast_cap):
+            if not (_is_int(sl.tool_id) and _is_int(sl.reserved_cost)):
+                return None
+            if not (0 <= sl.tool_id <= U32_MAX and 1 <= sl.reserved_cost <= p.blast_cap):
                 return None
             if (not isinstance(sl.canon_path, str)) or len(sl.canon_path) >= SB_MAX_PATH or "\x00" in sl.canon_path:
+                return None
+            if sl.canon_path and (not _is_canonical_config_path(sl.canon_path, allow_trailing_slash=False)):
                 return None
             if resv > (p.blast_cap - sl.reserved_cost):
                 return None
@@ -466,28 +496,41 @@ def _clear_all_leases(s: State) -> bool:
 def state_valid(p: Policy, s: Optional[State]) -> Optional[Tuple[int, int]]:
     if s is None:
         return None
+    if not all(_is_int(v) for v in (s.h_q, s.cap_mask, s.blast_used, s.clean_streak)):
+        return None
     if not (0 <= s.h_q <= SB_DOMAIN_LIMIT_Q32 and 0 <= s.cap_mask <= U64_MAX):
         return None
-    if not (0 <= s.blast_used <= p.blast_cap and 0 <= s.clean_streak <= U32_MAX):
+    if not (0 <= s.blast_used <= p.blast_cap and 0 <= s.clean_streak < p.dwell_max):
         return None
-    if s.mode not in (ShieldMode.ACTIVE, ShieldMode.LEASE_STAGED, ShieldMode.BACKUP):
+    if (not _is_int(s.mode)) or s.mode not in (ShieldMode.ACTIVE, ShieldMode.LEASE_STAGED, ShieldMode.BACKUP):
         return None
     lc = _sum_leases_checked(p, s)
     if lc is None:
         return None
     resv, cnt = lc
+    if s.mode == ShieldMode.BACKUP and cnt != 0:
+        return None
     if resv > (p.blast_cap - s.blast_used) or cnt > p.max_staged_leases:
         return None
     return resv, cnt
 
 
 def _continuous_check(p: Policy, h_curr_q: int, ctx: SensorCtx, prop: Proposal) -> Reason:
-    if not (p.u_min_q <= prop.u_q <= p.u_max_q):
+    # 1. Environmental shift alarm FIRST so malformed proposals can NEVER mask e_process_trig!
+    if ctx.e_process_trig:
+        return Reason.ERR_EPROCESS
+    # 2. Trusted actuator bounds [u_min_q, u_max_q] (strict int check blocks bool/float pollution)
+    if (not _is_int(prop.u_q)) or (not (p.u_min_q <= prop.u_q <= p.u_max_q)):
         return Reason.ERR_DOMAIN
+    # 3. Outward-quantized CBF + first-class integer 1-step jump margin `d_jump_q`
     h_next_lo = h_curr_q + prop.u_q - ctx.d_env_q
+    h_next_jump = h_curr_q + prop.u_q - p.d_jump_q
     fl_decay = floor_div_q32(p.alpha_lo_q, h_curr_q)
-    if h_next_lo < 0 or (prop.u_q - ctx.d_env_q + fl_decay) < 0:
+    if h_next_lo < 0 or h_next_jump < 0 or (prop.u_q - ctx.d_env_q + fl_decay) < 0:
         return Reason.ERR_CBF
+    # 4. Exact 2D integer Farkas polytope certificate
+    if not (_is_int(prop.farkas_lam0) and _is_int(prop.farkas_lam1) and _is_int(prop.farkas_lam2)):
+        return Reason.ERR_FARKAS
     if not (
         0 < prop.farkas_lam0 <= SB_FARKAS_LIMIT
         and 0 <= prop.farkas_lam1 <= SB_FARKAS_LIMIT
@@ -498,8 +541,6 @@ def _continuous_check(p: Policy, h_curr_q: int, ctx: SensorCtx, prop: Proposal) 
         return Reason.ERR_FARKAS
     if (prop.farkas_lam1 * ctx.x1_hi + prop.farkas_lam2 * ctx.x2_hi) >= (prop.farkas_lam0 * p.b_safe):
         return Reason.ERR_FARKAS
-    if ctx.e_process_trig:
-        return Reason.ERR_EPROCESS
     return Reason.OK
 
 
@@ -524,18 +565,19 @@ def backup_step(p: Policy, s: State, h_curr_q: int, d_actual_q: int, e_alert: bo
 def _failsafe_backup(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], reason: Reason) -> ExecGrant:
     aborted = False
     if s is not None:
-        d_usable = (ctx is not None) and (-SB_DOMAIN_LIMIT_Q32 <= ctx.d_actual_q <= p.d_max_q)
-        h_meas_ok = (ctx is not None) and (0 <= ctx.h_meas_q <= SB_DOMAIN_LIMIT_Q32)
+        d_usable = (ctx is not None) and _is_int(ctx.d_actual_q) and (-SB_DOMAIN_LIMIT_Q32 <= ctx.d_actual_q <= SB_DOMAIN_LIMIT_Q32)
+        h_meas_ok = (ctx is not None) and _is_int(ctx.h_meas_q) and (0 <= ctx.h_meas_q <= SB_DOMAIN_LIMIT_Q32)
+        s_h_ok = _is_int(s.h_q) and (0 <= s.h_q <= SB_DOMAIN_LIMIT_Q32)
         if h_meas_ok and d_usable:
             assert ctx is not None
             s.h_q = clamp_domain(ctx.h_meas_q + p.u_backup_q - ctx.d_actual_q)
-        elif (ctx is None or ctx.h_meas_q >= 0) and (0 <= s.h_q <= SB_DOMAIN_LIMIT_Q32) and d_usable:
+        elif (ctx is None or (_is_int(ctx.h_meas_q) and ctx.h_meas_q >= 0)) and s_h_ok and d_usable:
             assert ctx is not None
             s.h_q = clamp_domain(s.h_q + p.u_backup_q - ctx.d_actual_q)
-        elif ctx is not None and ctx.h_meas_q < 0:
+        elif ctx is not None and ((_is_int(ctx.h_meas_q) and ctx.h_meas_q < 0) or (_is_int(ctx.d_actual_q) and ctx.d_actual_q > SB_DOMAIN_LIMIT_Q32)):
             s.h_q = 0
         else:
-            s.h_q = clamp_domain(s.h_q)
+            s.h_q = clamp_domain(s.h_q) if _is_int(s.h_q) else 0
         aborted = _clear_all_leases(s)
         s.mode = ShieldMode.BACKUP
         s.clean_streak = 0
@@ -562,17 +604,32 @@ def shield_step(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], prop: O
         ab = backup_step(p, s, h_curr_q, ctx.d_actual_q, ctx.e_process_trig, False)
         return ExecGrant(False, True, ab, Reason.ERR_IN_BACKUP, p.u_backup_q)
 
+    next_mode = ShieldMode.LEASE_STAGED if ctx.soft_stage else ShieldMode.ACTIVE
     cr = _continuous_check(p, h_curr_q, ctx, prop)
+    if cr == Reason.ERR_EPROCESS:
+        # Real environmental distribution shift -> full BACKUP dwell recovery + atomic lease wipe
+        ab = backup_step(p, s, h_curr_q, ctx.d_actual_q, True, True)
+        return ExecGrant(False, True, ab, Reason.ERR_EPROCESS, p.u_backup_q)
     if cr != Reason.OK:
-        ab = backup_step(p, s, h_curr_q, ctx.d_actual_q, ctx.e_process_trig, True)
-        return ExecGrant(False, True, ab, cr, p.u_backup_q)
+        # Untrusted malformed proposal while environment is healthy -> safe 1-tick backup actuation
+        # IN-MODE (no multi-tick BACKUP lockout; closes FLAG_5_STARVATION_DOS!).
+        s.h_q = clamp_domain(h_curr_q + p.u_backup_q - ctx.d_actual_q)
+        s.mode = next_mode
+        s.clean_streak = 0
+        return ExecGrant(False, True, False, cr, p.u_backup_q)
 
     h_next = clamp_domain(h_curr_q + prop.u_q - ctx.d_actual_q)
-    next_mode = ShieldMode.LEASE_STAGED if ctx.soft_stage else ShieldMode.ACTIVE
 
-    if not (0 <= prop.atten_cap_mask <= U64_MAX and 0 <= prop.extra_cost <= U64_MAX and 0 <= prop.lease_id <= U32_MAX):
+    if (
+        not (_is_int(prop.atten_cap_mask) and _is_int(prop.extra_cost) and _is_int(prop.lease_id))
+        or not (0 <= prop.atten_cap_mask <= U64_MAX and 0 <= prop.extra_cost <= U64_MAX and 0 <= prop.lease_id <= U32_MAX)
+    ):
         s.h_q = h_next; s.mode = next_mode; s.clean_streak = 0
         return ExecGrant(False, False, False, Reason.ERR_CAP_ESCALATION, prop.u_q)
+
+    if not _is_int(prop.tool_id):
+        s.h_q = h_next; s.mode = next_mode; s.clean_streak = 0
+        return ExecGrant(False, False, False, Reason.ERR_UNKNOWN_TOOL, prop.u_q)
 
     rule = next((r for r in p.tools if r.tool_id == prop.tool_id), None)
     if rule is None:
@@ -596,6 +653,10 @@ def shield_step(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], prop: O
     staged = (s.mode == ShieldMode.LEASE_STAGED) or ctx.soft_stage
     avail = p.blast_cap - s.blast_used - resv_total
     eff_out_cost = 0
+
+    if not _is_int(prop.op):
+        s.h_q = h_next; s.mode = next_mode; s.clean_streak = 0
+        return ExecGrant(False, False, False, Reason.ERR_LEASE_STATE, prop.u_q)
 
     if prop.op == ActionOp.COMMIT:
         if not rule.is_irreversible:
@@ -633,12 +694,13 @@ def shield_step(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], prop: O
             s.h_q = h_next; s.mode = next_mode; s.clean_streak = 0
             return ExecGrant(False, False, False, Reason.ERR_LEASE_STAGE, prop.u_q)
         expected_path = canon_path if rule.requires_path else ""
+        # Exact byte-for-byte path match closes case-swapped lease TOCTOU!
         if (
             prop.lease_id >= p.max_staged_leases
             or (not s.leases[prop.lease_id].active)
             or s.leases[prop.lease_id].tool_id != rule.tool_id
             or s.leases[prop.lease_id].reserved_cost != cost
-            or (not _path_eq(s.leases[prop.lease_id].canon_path, expected_path, p.case_insensitive))
+            or (s.leases[prop.lease_id].canon_path != expected_path)
         ):
             s.h_q = h_next; s.mode = next_mode; s.clean_streak = 0
             return ExecGrant(False, False, False, Reason.ERR_LEASE_STATE, prop.u_q)
@@ -651,12 +713,13 @@ def shield_step(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], prop: O
         sl.canon_path = ""
     elif prop.op == ActionOp.ABORT_LEASE:
         expected_path = canon_path if rule.requires_path else ""
+        # Exact byte-for-byte path match closes case-swapped lease TOCTOU!
         if (
             prop.lease_id >= p.max_staged_leases
             or (not s.leases[prop.lease_id].active)
             or s.leases[prop.lease_id].tool_id != rule.tool_id
             or s.leases[prop.lease_id].reserved_cost != cost
-            or (not _path_eq(s.leases[prop.lease_id].canon_path, expected_path, p.case_insensitive))
+            or (s.leases[prop.lease_id].canon_path != expected_path)
         ):
             s.h_q = h_next; s.mode = next_mode; s.clean_streak = 0
             return ExecGrant(False, False, False, Reason.ERR_LEASE_STATE, prop.u_q)
@@ -740,6 +803,7 @@ class VilleMixtureShiftGuard:
         self.shift_mult = shift_mult
         self.delta = delta
         self.inv_delta = 1.0 / delta
+        self._log_cap = max(50.0, math.log(self.inv_delta) + 10.0)
         self._log_m = [float("-inf") for _ in self.GAMMAS]
         self._log_gpow = [0.0 for _ in self.GAMMAS]
         self._log_gammas = [math.log(g) for g in self.GAMMAS]
@@ -768,7 +832,7 @@ class VilleMixtureShiftGuard:
             1.0 / (self.sigma0 * self.sigma0) - 1.0 / (self.sigma1 * self.sigma1)
         )
 
-        log_cap = 50.0
+        log_cap = self._log_cap
         total_e = 0.0
         for j in range(len(self.GAMMAS)):
             log_w_t = self._log_1m_gammas[j] + self._log_gpow[j]
