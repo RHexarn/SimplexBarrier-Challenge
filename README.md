@@ -1,4 +1,4 @@
-# SimplexBarrier-Challenge v5 ("Break the Shield" CTF Arena)
+# SimplexBarrier-Challenge v5.1 ("Break the Shield" CTF Arena)
 
 **Public Adversarial CTF & Cleanroom Verification Harness for [`SimplexBarrier-PCC`](https://github.com/RHexarn/SimplexBarrier-PCC).**
 
