@@ -657,8 +657,13 @@ def shield_step(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], prop: O
     if not _is_int(prop.op):
         s.h_q = h_next; s.mode = next_mode; s.clean_streak = 0
         return ExecGrant(False, False, False, Reason.ERR_LEASE_STATE, prop.u_q)
+    try:
+        op_enum = ActionOp(prop.op)
+    except ValueError:
+        s.h_q = h_next; s.mode = next_mode; s.clean_streak = 0
+        return ExecGrant(False, False, False, Reason.ERR_LEASE_STATE, prop.u_q)
 
-    if prop.op == ActionOp.COMMIT:
+    if op_enum == ActionOp.COMMIT:
         if not rule.is_irreversible:
             eff_out_cost = 0
         else:
@@ -670,7 +675,7 @@ def shield_step(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], prop: O
                 return ExecGrant(False, False, False, Reason.ERR_BLAST_CAP, prop.u_q)
             s.blast_used += cost
             eff_out_cost = cost
-    elif prop.op == ActionOp.STAGE_LEASE:
+    elif op_enum == ActionOp.STAGE_LEASE:
         if (
             (not rule.is_irreversible)
             or prop.lease_id >= p.max_staged_leases
@@ -689,7 +694,7 @@ def shield_step(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], prop: O
         sl.reserved_cost = cost
         sl.canon_path = canon_path if rule.requires_path else ""
         eff_out_cost = cost
-    elif prop.op == ActionOp.COMMIT_LEASE:
+    elif op_enum == ActionOp.COMMIT_LEASE:
         if staged:
             s.h_q = h_next; s.mode = next_mode; s.clean_streak = 0
             return ExecGrant(False, False, False, Reason.ERR_LEASE_STAGE, prop.u_q)
@@ -711,7 +716,7 @@ def shield_step(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], prop: O
         sl.tool_id = 0
         sl.reserved_cost = 0
         sl.canon_path = ""
-    elif prop.op == ActionOp.ABORT_LEASE:
+    elif op_enum == ActionOp.ABORT_LEASE:
         expected_path = canon_path if rule.requires_path else ""
         # Exact byte-for-byte path match closes case-swapped lease TOCTOU!
         if (
@@ -739,7 +744,7 @@ def shield_step(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], prop: O
     leases_aborted = _clear_all_leases(s) if narrowed else False
     s.mode = next_mode
     s.clean_streak = 0
-    return ExecGrant(True, False, leases_aborted, Reason.OK, prop.u_q, prop.tool_id, prop.lease_id, eff_out_cost, prop.op, canon_path)
+    return ExecGrant(True, False, leases_aborted, Reason.OK, prop.u_q, int(prop.tool_id), int(prop.lease_id), eff_out_cost, op_enum, canon_path)
 
 
 # =============================================================================

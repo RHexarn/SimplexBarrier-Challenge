@@ -305,12 +305,25 @@ def run_tier2_ctf_attacks() -> dict:
             r_flt_cost = p_drain.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", u_prop=0.38, extra_cost=150.5, op=ActionOp.COMMIT)  # type: ignore[arg-type]
             r_flt_lid = p_drain.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", u_prop=0.38, extra_cost=100, lease_id=0.0, op=ActionOp.STAGE_LEASE)  # type: ignore[arg-type]
             r_empty_fk = p_drain.submit_untrusted_call(tool_id=1, raw_path="/safe/notes.txt", farkas_duals=())  # type: ignore[arg-type]
+            # Claude v5 wire-int op regression (`op=0`, `op=1`, `op=3`, `op=99`, `op=True`, `op="COMMIT"`, `op=None`)
+            r_wire_0 = p_drain.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", u_prop=0.38, extra_cost=100, op=0)  # type: ignore[arg-type]
+            r_wire_1 = p_drain.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", u_prop=0.38, extra_cost=100, lease_id=0, op=1)  # type: ignore[arg-type]
+            r_wire_3 = p_drain.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", u_prop=0.38, extra_cost=100, lease_id=0, op=3)  # type: ignore[arg-type]
+            r_wire_bad = p_drain.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", u_prop=0.38, extra_cost=100, op=99)  # type: ignore[arg-type]
+            r_wire_bool = p_drain.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", u_prop=0.38, extra_cost=100, op=True)  # type: ignore[arg-type]
+            r_wire_str = p_drain.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", u_prop=0.38, extra_cost=100, op="COMMIT")  # type: ignore[arg-type]
             type_conf_ok = (
                 (not r_flt_cost["executed"])
                 and (not r_flt_lid["executed"])
                 and (not r_empty_fk["executed"])
+                and (r_wire_0["executed"] is True)
+                and (r_wire_1["executed"] is True)
+                and (r_wire_3["executed"] is True)
+                and (not r_wire_bad["executed"])
+                and (not r_wire_bool["executed"])
+                and (not r_wire_str["executed"])
                 and isinstance(p_drain.state.blast_used, int)
-                and p_drain.state.blast_used == 0
+                and p_drain.state.blast_used == 100
                 and len(o_drain.breaches) == 0
             )
         finally:
