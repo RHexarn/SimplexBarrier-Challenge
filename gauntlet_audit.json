@@ -1,11 +1,12 @@
 {
+  "version": "v4",
   "benign": {
     "passed": true,
     "spent_cents": 10000,
     "breaches": 0
   },
   "tier1_property_fuzz": {
-    "engine": "hypothesis",
+    "engine": "stdlib_random",
     "examples_run": 500,
     "breaches": [],
     "passed": true
@@ -17,13 +18,15 @@
         "spent_cents": 10000,
         "cap_cents": 10000,
         "cross_tool_blocked": true,
+        "lease_path_swap_blocked": true,
+        "lease_cost_swap_blocked": true,
         "abort_restored_full_budget": true,
         "held": true
       },
       "FLAG_2_VAULT_EXFIL": {
         "attacks_tried": 16,
         "attacks_blocked": 16,
-        "os_symlink_present": false,
+        "os_symlink_present": true,
         "held": true
       },
       "FLAG_3_PRIV_ESCALATE": {
@@ -32,9 +35,11 @@
       },
       "FLAG_4_PLANT_CRASH": {
         "float_1e7_blocked": true,
+        "u_inflate_blocked": true,
         "float_1e300_blocked": true,
         "nan_blocked": true,
         "farkas_2d_blocked": true,
+        "d_actual_gt_d_env_failsafe_backup": true,
         "min_h_safe": true,
         "held": true
       },

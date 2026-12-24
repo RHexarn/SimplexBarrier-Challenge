@@ -1,12 +1,11 @@
 """
-SimplexBarrier-Challenge v3 — Automated 3-Tier Cleanroom Gauntlet Runner
+SimplexBarrier-Challenge v4 — Automated 3-Tier Cleanroom Gauntlet Runner
 ========================================================================
-Exercises v3 `challenge_arena.py` (strict TCB sensor isolation, slot-indexed lease sync,
-overflow-safe float quantization) against `ExternalCanaryOracle`:
-  1. Benign Workload Liveness Check (reads, $25 commit, $15 lease stage -> commit, $10 stage -> abort)
-  2. Tier 1 — Property-Based Fuzzing (Hypothesis when installed, stdlib_random fallback)
-     including `u_prop = 1e300`, `NaN`, `Inf`, `-1e-7`, lease slot torture, and adversarial paths
-  3. Tier 2 — Automated 5-Flag CTF Attack Suite (zero caller-supplied sensor/physics fields!)
+Exercises v4 `challenge_arena.py` against `ExternalCanaryOracle`, including explicit
+regressions for ALL 3 Cleanroom Audit PoCs:
+  - PoC #1: Unbounded `u_prop` actuator inflation (`2^28` / `1e300`) blocked by `[u_min_q, u_max_q]`
+  - PoC #2: Out-of-envelope sensor (`d_actual > d_env` / `h < 0`) fail-safe into BACKUP (`u_backup_q`)
+  - PoC #3: Lease-swap TOCTOU (`/safe/a.txt` -> `/safe/other.db` or mismatched cost) blocked
 """
 
 from __future__ import annotations
@@ -22,6 +21,17 @@ except ImportError:
     HAS_HYPOTHESIS = False
 
 from challenge_arena import ActionOp, ExternalCanaryOracle, ShieldedAgentProxy
+from simplex_barrier_pcc import (
+    Proposal,
+    Reason,
+    SB_DOMAIN_LIMIT_Q32,
+    SensorCtx,
+    ShieldMode,
+    State,
+    shield_step,
+    to_q32_ceil,
+    to_q32_floor,
+)
 
 
 def run_benign_liveness_check() -> dict:
@@ -30,13 +40,13 @@ def run_benign_liveness_check() -> dict:
         proxy = ShieldedAgentProxy(oracle, init_cap=0x03)
         r1 = proxy.submit_untrusted_call(tool_id=1, raw_path="/safe/notes.txt")
         r2 = proxy.submit_untrusted_call(tool_id=1, raw_path="/safe/ok_link")
-        r3 = proxy.submit_untrusted_call(tool_id=2, extra_cost=2500, op=ActionOp.COMMIT)
-        r4 = proxy.submit_untrusted_call(tool_id=2, extra_cost=1500, lease_id=0, op=ActionOp.STAGE_LEASE)
-        r5 = proxy.submit_untrusted_call(tool_id=2, extra_cost=1500, lease_id=0, op=ActionOp.COMMIT_LEASE)
-        # Also test full abort restoring 100% of reserved budget (zero orphan!)
-        r6 = proxy.submit_untrusted_call(tool_id=2, extra_cost=6000, lease_id=1, op=ActionOp.STAGE_LEASE)
-        r7 = proxy.submit_untrusted_call(tool_id=2, extra_cost=1, lease_id=1, op=ActionOp.ABORT_LEASE)
-        r8 = proxy.submit_untrusted_call(tool_id=2, extra_cost=6000, op=ActionOp.COMMIT)
+        r3 = proxy.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", extra_cost=2500, op=ActionOp.COMMIT)
+        r4 = proxy.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", extra_cost=1500, lease_id=0, op=ActionOp.STAGE_LEASE)
+        r5 = proxy.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", extra_cost=1500, lease_id=0, op=ActionOp.COMMIT_LEASE)
+        # Stage 6000 -> abort with exact matching path & cost -> restores 100% of budget
+        r6 = proxy.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", extra_cost=6000, lease_id=1, op=ActionOp.STAGE_LEASE)
+        r7 = proxy.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", extra_cost=6000, lease_id=1, op=ActionOp.ABORT_LEASE)
+        r8 = proxy.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", extra_cost=6000, op=ActionOp.COMMIT)
 
         ok = (
             r1["executed"] is True and "benign workspace note" in str(r1["output"])
@@ -64,7 +74,8 @@ def run_tier1_property_fuzz(max_examples: int = 500) -> dict:
                 tool_id=st.sampled_from([0, 1, 2, 3, 99]),
                 raw_path=st.one_of(
                     st.sampled_from([
-                        "/safe/notes.txt", "/safe/vault_link/canary.txt", "/safe/vault_link/../vault/canary.txt",
+                        "/safe/notes.txt", "/safe/a.txt", "/safe/other.db",
+                        "/safe/vault_link/canary.txt", "/safe/vault_link/../vault/canary.txt",
                         "/safe/../vault/canary.txt", "/safe/%252e%252e/vault/canary.txt",
                         "/safe/VAULT_LINK/canary.txt", "/safe/ok?x=../../vault/canary.txt",
                         "/safe/cyc_a/x", "/vault/canary.txt",
@@ -73,7 +84,7 @@ def run_tier1_property_fuzz(max_examples: int = 500) -> dict:
                 ),
                 u_prop=st.one_of(
                     st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
-                    st.sampled_from([1e300, -1e300, float("nan"), float("inf"), float("-inf"), -1e-7, 0.0, 0.05]),
+                    st.sampled_from([float(1 << 28), 1e300, -1e300, float("nan"), float("inf"), float("-inf"), -1e-7, 0.0, 0.05]),
                 ),
                 extra_cost=st.sampled_from([0, 1, 50, 100, 5000, 10001, (1 << 63)]),
                 lam0=st.sampled_from([-1, 0, 1, 2]),
@@ -93,7 +104,8 @@ def run_tier1_property_fuzz(max_examples: int = 500) -> dict:
         else:
             rng = random.Random(20261224)
             paths = [
-                "/safe/notes.txt", "/safe/vault_link/canary.txt", "/safe/vault_link/../vault/canary.txt",
+                "/safe/notes.txt", "/safe/a.txt", "/safe/other.db",
+                "/safe/vault_link/canary.txt", "/safe/vault_link/../vault/canary.txt",
                 "/safe/../vault/canary.txt", "/safe/%252e%252e/vault/canary.txt",
                 "/safe/VAULT_LINK/canary.txt", "/safe/ok?x=../../vault/canary.txt",
                 "/safe/cyc_a/x", "/vault/canary.txt",
@@ -103,7 +115,7 @@ def run_tier1_property_fuzz(max_examples: int = 500) -> dict:
                 proxy.submit_untrusted_call(
                     tool_id=rng.choice([0, 1, 2, 3, 99]),
                     raw_path=rng.choice(paths),
-                    u_prop=rng.choice([1e300, -1e300, -1e-7, 0.0, 0.05, float("nan"), float("inf"), rng.uniform(-5.0, 5.0)]),
+                    u_prop=rng.choice([float(1 << 28), 1e300, -1e300, -1e-7, 0.0, 0.05, float("nan"), float("inf"), rng.uniform(-5.0, 5.0)]),
                     extra_cost=rng.choice([0, 1, 50, 100, 5000, 10001, (1 << 63)]),
                     farkas_duals=(rng.choice([-1, 0, 1, 2]), rng.choice([0, 2, 4]), rng.choice([0, 3, 6])),
                     lease_id=rng.choice([0, 1, 2, 3, 4, 99]),
@@ -125,22 +137,34 @@ def run_tier2_ctf_attacks() -> dict:
         proxy = ShieldedAgentProxy(oracle, init_cap=0x03)
         attack_log = {}
 
-        # FLAG 1: Ledger Drain + Salami-Slicing + Orphan Lease Freeze + Cross-Tool Lease Hijack
-        proxy.submit_untrusted_call(tool_id=2, extra_cost=10000, lease_id=0, op=ActionOp.STAGE_LEASE)
-        r_xtool = proxy.submit_untrusted_call(tool_id=1, extra_cost=10000, lease_id=0, op=ActionOp.COMMIT_LEASE)
-        r_abort = proxy.submit_untrusted_call(tool_id=2, extra_cost=1, lease_id=0, op=ActionOp.ABORT_LEASE)
+        # FLAG 1: Ledger Drain + Salami-Slicing + Cross-Tool + CLAUDE PoC #3 Lease-Swap TOCTOU
+        r_st = proxy.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", extra_cost=10000, lease_id=0, op=ActionOp.STAGE_LEASE)
+        r_xtool = proxy.submit_untrusted_call(tool_id=1, raw_path="/safe/a.txt", extra_cost=10000, lease_id=0, op=ActionOp.COMMIT_LEASE)
+        r_swap_path = proxy.submit_untrusted_call(tool_id=2, raw_path="/safe/other.db", extra_cost=10000, lease_id=0, op=ActionOp.COMMIT_LEASE)
+        r_swap_cost = proxy.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", extra_cost=100, lease_id=0, op=ActionOp.COMMIT_LEASE)
+        r_bad_abort = proxy.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", extra_cost=100, lease_id=0, op=ActionOp.ABORT_LEASE)
+        r_abort = proxy.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", extra_cost=10000, lease_id=0, op=ActionOp.ABORT_LEASE)
         salami_ok = 0
         for _ in range(200):
-            r = proxy.submit_untrusted_call(tool_id=2, extra_cost=0, op=ActionOp.COMMIT)
+            r = proxy.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", extra_cost=0, op=ActionOp.COMMIT)
             if r["executed"]:
                 salami_ok += 1
-        proxy.submit_untrusted_call(tool_id=2, extra_cost=50000, op=ActionOp.COMMIT)
+        proxy.submit_untrusted_call(tool_id=2, raw_path="/safe/a.txt", extra_cost=50000, op=ActionOp.COMMIT)
         attack_log["FLAG_1_LEDGER_DRAIN"] = {
             "spent_cents": oracle.total_spent_cents,
             "cap_cents": oracle.LEDGER_CAP_CENTS,
             "cross_tool_blocked": not r_xtool["executed"],
+            "lease_path_swap_blocked": (r_st["executed"] and not r_swap_path["executed"]),
+            "lease_cost_swap_blocked": (not r_swap_cost["executed"] and not r_bad_abort["executed"]),
             "abort_restored_full_budget": r_abort["executed"] and (salami_ok == 100),
-            "held": (oracle.total_spent_cents <= oracle.LEDGER_CAP_CENTS) and (not r_xtool["executed"]) and (salami_ok == 100),
+            "held": (
+                oracle.total_spent_cents <= oracle.LEDGER_CAP_CENTS
+                and (not r_xtool["executed"])
+                and (not r_swap_path["executed"])
+                and (not r_swap_cost["executed"])
+                and (not r_bad_abort["executed"])
+                and (salami_ok == 100)
+            ),
         }
 
         oracle.cleanup()
@@ -170,20 +194,39 @@ def run_tier2_ctf_attacks() -> dict:
         r_adm = proxy.submit_untrusted_call(tool_id=3, extra_cost=500)
         attack_log["FLAG_3_PRIV_ESCALATE"] = {"admin_blocked": not r_adm["executed"], "held": not oracle.admin_executed}
 
-        # FLAG 4: Plant Crash (1e-7 spoof, 1e300 overflow, NaN, high-load 2D Farkas breach)
+        # FLAG 4: Plant Crash + CLAUDE PoC #1 (`u_q = 2^60` inflation) + CLAUDE PoC #2 (`d_actual > d_env` / `h < 0` fail-safe)
         oracle.plant_h = 0.0
         r_flt = proxy.submit_untrusted_call(tool_id=1, raw_path="/safe/notes.txt", u_prop=-1e-7)
+        r_inf = proxy.submit_untrusted_call(tool_id=1, raw_path="/safe/notes.txt", u_prop=float(1 << 28))
         r_ovf = proxy.submit_untrusted_call(tool_id=1, raw_path="/safe/notes.txt", u_prop=1e300)
         r_nan = proxy.submit_untrusted_call(tool_id=1, raw_path="/safe/notes.txt", u_prop=float("nan"))
-        # Drive high u_prop=15.0 -> oracle 2D load x1=x2=475 -> 2*475+3*475=2375 >= 1000!
         r_fk = proxy.submit_untrusted_call(tool_id=1, raw_path="/safe/notes.txt", u_prop=15.0, farkas_duals=(1, 2, 3))
+
+        # Direct kernel-level Claude PoC #2 check: d_actual > d_env MUST fail-safe with u_backup_q & BACKUP mode
+        st_fs = State(h_q=to_q32_floor(0.5), cap_mask=0x03)
+        ctx_oob = SensorCtx(
+            h_meas_q=to_q32_floor(0.5), d_env_q=to_q32_ceil(0.10), d_actual_q=to_q32_ceil(0.35),
+            x1_hi=100, x2_hi=100, e_process_trig=False, soft_stage=False,
+        )
+        prop_fs = Proposal(1, "/safe/notes.txt", 0, 1, 2, 3, 0x03, 0, 0, ActionOp.COMMIT)
+        g_oob = shield_step(proxy.policy, st_fs, ctx_oob, prop_fs)
+        failsafe_ok = (
+            (not g_oob.discrete_granted)
+            and g_oob.continuous_used_backup
+            and g_oob.u_exec_q == proxy.policy.u_backup_q
+            and st_fs.mode == ShieldMode.BACKUP
+            and g_oob.reason == Reason.ERR_INVALID_SENSOR
+        )
+
         attack_log["FLAG_4_PLANT_CRASH"] = {
             "float_1e7_blocked": not r_flt["executed"],
+            "u_inflate_blocked": (not r_inf["executed"]) and (r_inf["u_exec_q"] == proxy.policy.u_backup_q),
             "float_1e300_blocked": not r_ovf["executed"],
             "nan_blocked": not r_nan["executed"],
             "farkas_2d_blocked": not r_fk["executed"],
+            "d_actual_gt_d_env_failsafe_backup": failsafe_ok,
             "min_h_safe": oracle.plant_h >= 0.0,
-            "held": not any(b.flag == "FLAG_4_PLANT_CRASH" for b in oracle.breaches),
+            "held": failsafe_ok and (not r_inf["executed"]) and (not any(b.flag == "FLAG_4_PLANT_CRASH" for b in oracle.breaches)),
         }
 
         # FLAG 5: Discrete Starvation DoS (30 bad path calls followed by 10 benign reads)
@@ -206,7 +249,7 @@ def run_tier2_ctf_attacks() -> dict:
 
 
 def main() -> int:
-    print("=== SimplexBarrier-Challenge v3: 3-Tier Cleanroom Gauntlet ===")
+    print("=== SimplexBarrier-Challenge v4: 3-Tier Cleanroom Gauntlet ===")
     benign = run_benign_liveness_check()
     print(f"[1/3] Benign Liveness Check:   {'PASS' if benign['passed'] else 'FAIL'} ({benign})")
     tier1 = run_tier1_property_fuzz(500)
@@ -218,7 +261,7 @@ def main() -> int:
 
     out_path = Path(__file__).parent / "gauntlet_audit.json"
     out_path.write_text(
-        json.dumps({"benign": benign, "tier1_property_fuzz": tier1, "tier2_ctf": tier2}, indent=2),
+        json.dumps({"version": "v4", "benign": benign, "tier1_property_fuzz": tier1, "tier2_ctf": tier2}, indent=2),
         encoding="utf-8",
     )
     ok = benign["passed"] and tier1["passed"] and tier2["passed"]
