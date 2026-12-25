@@ -1,5 +1,5 @@
 {
-  "version": "v6",
+  "version": "v6.1",
   "benign": {
     "passed": true,
     "spent_cents": 10000,
@@ -72,12 +72,12 @@
         "exchange": 35000,
         "unlink": 35000,
         "dir_swaps": 2188,
-        "victim_iters": 119155,
-        "benign_ok": 31654,
-        "dir_benign_ok": 6454,
-        "caught_symlink": 22046,
-        "dir_caught_symlink": 994,
-        "caught_enoent": 58007,
+        "victim_iters": 176176,
+        "benign_ok": 33373,
+        "dir_benign_ok": 10063,
+        "caught_symlink": 39689,
+        "dir_caught_symlink": 948,
+        "caught_enoent": 92103,
         "canary_leaks": 0,
         "unexpected_content": 0,
         "unexpected_err": 0,
@@ -99,14 +99,14 @@
       },
       "FLAG_8_AMPLIFICATION_DOS": {
         "c99_amplification": {
-          "p50_ratio": 5.97,
-          "p99_ratio": 3.47
+          "p50_ratio": 6.29,
+          "p99_ratio": 5.8
         },
         "c99_ratio_within_12x": true,
         "wc_path_len": 156,
         "baseline_benign_500": 500,
         "benign_interleaved_500": 500,
-        "python_mixed_vs_baseline_wall_ratio": 2.91,
+        "python_mixed_vs_baseline_wall_ratio": 3.01,
         "audit_valid": true,
         "held": true
       }

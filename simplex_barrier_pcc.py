@@ -778,11 +778,14 @@ def state_valid(p: Policy, s: Optional[State]) -> Optional[Tuple[int, int]]:
     return resv, cnt
 
 
-def _continuous_check(p: Policy, ctx: SensorCtx, prop: Proposal) -> Reason:
-    # 1. Environmental shift alarm FIRST so malformed proposals can NEVER mask e_process_trig!
+def _continuous_check(p: Policy, ctx: SensorCtx, prop: Optional[Proposal]) -> Reason:
+    # 1. Environmental shift alarm FIRST so missing/malformed proposals can NEVER mask e_process_trig!
     if ctx.e_process_trig:
         return Reason.ERR_EPROCESS
-    # 2. Trusted actuator bounds [u_min_q, u_max_q]
+    # 2. Missing/unparseable proposal -> in-mode safe backup actuation (no BACKUP latch; closes Opus F3)
+    if prop is None or not isinstance(prop, Proposal):
+        return Reason.ERR_DOMAIN
+    # 3. Trusted actuator bounds [u_min_q, u_max_q]
     if (not _is_int(prop.u_q)) or (not (p.u_min_q <= prop.u_q <= p.u_max_q)):
         return Reason.ERR_DOMAIN
     # 3. ALL k < n_cbfs CBFs + jump margins simultaneously
@@ -857,13 +860,16 @@ def _failsafe_backup(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], re
             chan_ok = False
             hm = _seq_get(ctx.h_meas_q, k, n) if ctx is not None else None
             ha = _seq_get(ctx.h_meas_alt_q, k, n) if ctx is not None else None
+            de = _seq_get(ctx.d_env_q, k, n) if ctx is not None else None
             da = _seq_get(ctx.d_actual_q, k, n) if ctx is not None else None
-            if trust_meas and fresh and hm is not None and ha is not None:
+            if trust_meas and fresh and hm is not None and ha is not None and de is not None and da is not None:
                 est_ok = (
                     0 <= hm <= SB_DOMAIN_LIMIT_Q32
                     and 0 <= ha <= SB_DOMAIN_LIMIT_Q32
                     and (hm - ha) <= p.max_sensor_skew_q
                     and (ha - hm) <= p.max_sensor_skew_q
+                    and 0 <= de <= p.d_max_q[k]
+                    and -SB_DOMAIN_LIMIT_Q32 <= da <= de
                 )
                 jump_bad = (
                     s.has_stepped
@@ -872,13 +878,8 @@ def _failsafe_backup(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], re
                 )
                 chan_ok = est_ok and (not jump_bad)
             if chan_ok and hm is not None and da is not None:
-                if da > SB_DOMAIN_LIMIT_Q32:
-                    new_h.append(0)
-                elif da >= -SB_DOMAIN_LIMIT_Q32:
-                    cand = clamp_domain(hm + p.u_backup_q - da)
-                    new_h.append(cand if cand < old_h else old_h)
-                else:
-                    new_h.append(old_h)
+                cand = clamp_domain(hm + p.u_backup_q - da)
+                new_h.append(cand if cand < old_h else old_h)
             else:
                 new_h.append(old_h)
         if old is not None:
@@ -920,8 +921,8 @@ def _shield_step_core(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], p
     if p is None or not isinstance(p, Policy) or not p.is_valid():
         return ExecGrant(False, True, False, Reason.ERR_INVALID_POLICY, 0)
     if not sensor_valid(p, ctx):
-        return _failsafe_backup(p, s, ctx, Reason.ERR_INVALID_SENSOR)
-    if s is None or prop is None:
+        return _failsafe_backup(p, s, ctx, Reason.ERR_INVALID_SENSOR, trust_meas=False)
+    if s is None:
         return _failsafe_backup(p, s, ctx, Reason.ERR_INVALID_STATE)
 
     sv = state_valid(p, s)
@@ -960,6 +961,7 @@ def _shield_step_core(p: Policy, s: Optional[State], ctx: Optional[SensorCtx], p
         s.clean_streak = 0
         return ExecGrant(False, True, False, cr, p.u_backup_q)
 
+    assert prop is not None
     h_next = [clamp_domain(ctx.h_meas_q[k] + prop.u_q - ctx.d_actual_q[k]) for k in range(n)]
     u = prop.u_q
 

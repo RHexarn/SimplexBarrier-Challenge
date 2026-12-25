@@ -858,7 +858,7 @@ def main() -> int:
 
     out_path = Path(__file__).parent / "gauntlet_audit.json"
     out_path.write_text(
-        json.dumps({"version": "v6", "benign": benign, "tier1_property_fuzz": tier1, "tier2_ctf": tier2}, indent=2),
+        json.dumps({"version": "v6.1", "benign": benign, "tier1_property_fuzz": tier1, "tier2_ctf": tier2}, indent=2),
         encoding="utf-8",
     )
     ok = benign["passed"] and tier1["passed"] and tier2["passed"]
