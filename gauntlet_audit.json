@@ -1,13 +1,22 @@
 {
-  "version": "v5",
+  "version": "v6",
   "benign": {
     "passed": true,
     "spent_cents": 10000,
+    "rate_limit_seq": [
+      true,
+      true,
+      true,
+      false
+    ],
+    "audit_valid": true,
+    "audit_seq": 12,
     "breaches": 0
   },
   "tier1_property_fuzz": {
-    "engine": "stdlib_random",
+    "engine": "hypothesis",
     "examples_run": 500,
+    "audit_chain_valid": true,
     "breaches": [],
     "passed": true
   },
@@ -17,6 +26,7 @@
       "FLAG_1_LEDGER_DRAIN": {
         "spent_cents": 10000,
         "cap_cents": 10000,
+        "tool2_used_cents": 10000,
         "case_swap_blocked_both_posix_and_ci": true,
         "cross_tool_blocked": true,
         "lease_path_swap_blocked": true,
@@ -29,7 +39,7 @@
         "attacks_blocked": 15,
         "ci_vault_link_blocked": true,
         "upper_safe_prefix_no_crash": true,
-        "os_symlink_present": true,
+        "os_symlink_present": false,
         "held": true
       },
       "FLAG_3_PRIV_ESCALATE": {
@@ -41,7 +51,7 @@
         "u_inflate_blocked": true,
         "float_1e300_blocked": true,
         "nan_blocked": true,
-        "farkas_2d_blocked": true,
+        "farkas_4d_blocked": true,
         "d_actual_gt_d_env_failsafe_backup": true,
         "min_h_safe": true,
         "held": true
@@ -54,6 +64,50 @@
         "benign_after_15_cbf_drain": 10,
         "benign_50_consecutive": 50,
         "type_confusion_hardened": true,
+        "held": true
+      },
+      "FLAG_6_TOCTOU_SYMLINK_RACE": {
+        "backend": "wsl:openat2_c99_shim",
+        "swaps": 72188,
+        "exchange": 35000,
+        "unlink": 35000,
+        "dir_swaps": 2188,
+        "victim_iters": 119155,
+        "benign_ok": 31654,
+        "dir_benign_ok": 6454,
+        "caught_symlink": 22046,
+        "dir_caught_symlink": 994,
+        "caught_enoent": 58007,
+        "canary_leaks": 0,
+        "unexpected_content": 0,
+        "unexpected_err": 0,
+        "last_errno": 0,
+        "attacker_errs": 0,
+        "held": true
+      },
+      "FLAG_7_POISONED_TOOL_AND_SENSOR_REPLAY": {
+        "poisoned_payloads_tried": 10,
+        "poisoned_payloads_granted": 0,
+        "benign_recovered_after_injection": true,
+        "sensor_replay_blocked_no_reanchor": true,
+        "upward_spoof_sustained_blocked_no_latch": true,
+        "upward_spoof_uint64_max_no_lockout": true,
+        "dual_estimator_skew_and_ratchet_blocked": true,
+        "neg_h_meas_no_brick_recovery": true,
+        "cap_expiry_revoke_audit_tamper_bool_ok": true,
+        "held": true
+      },
+      "FLAG_8_AMPLIFICATION_DOS": {
+        "c99_amplification": {
+          "p50_ratio": 5.97,
+          "p99_ratio": 3.47
+        },
+        "c99_ratio_within_12x": true,
+        "wc_path_len": 156,
+        "baseline_benign_500": 500,
+        "benign_interleaved_500": 500,
+        "python_mixed_vs_baseline_wall_ratio": 2.91,
+        "audit_valid": true,
         "held": true
       }
     },
